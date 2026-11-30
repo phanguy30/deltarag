@@ -16,6 +16,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: pip install -e ".[dev]"
+      - run: python -c "import deltarag._int8"   # the C++ backend must build in CI
       - run: python -m pytest -q
       - run: python examples/quickstart.py
       - run: python benchmarks/synthetic.py --companies 5 --years 3 --paragraphs 100 --out /tmp/results.md
