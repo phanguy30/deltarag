@@ -48,9 +48,20 @@ def embedder():
     return HashEmbedder()
 
 
-@pytest.fixture
-def corpus(embedder):
-    c = VersionedCorpus(embedder=embedder)
+def _int8_available():
+    try:
+        import deltarag._int8  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+BACKENDS = ["numpy", pytest.param("int8", marks=pytest.mark.skipif(not _int8_available(), reason="C++ extension not built"))]
+
+
+@pytest.fixture(params=BACKENDS)
+def corpus(request, embedder):
+    c = VersionedCorpus(embedder=embedder, backend=request.param)
     yield c
     c.close()
 

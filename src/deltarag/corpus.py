@@ -186,6 +186,12 @@ class VersionedCorpus:
         similarity_threshold: word-set Jaccard similarity at or above which an
             edited paragraph counts as "modified" rather than removed plus new.
         batch_size: texts per embedder call.
+        backend: vector search backend. "numpy" (default) keeps float32 vectors
+            in memory and scores exactly. "int8" uses the C++ extension: vectors
+            are held as int8 (about 4x less memory), the best
+            ``k * int8_oversample`` candidates are found by approximate score and
+            then rescored exactly with the stored float vectors. "auto" picks
+            "int8" when the extension is built.
         recover: what to do with versions left pending by a crash:
             "forward" (finish them), "back" (discard them) or "none".
     """
@@ -199,9 +205,28 @@ class VersionedCorpus:
         similarity_threshold: float = 0.8,
         batch_size: int = 64,
         recover: str = "forward",
+        backend: str = "numpy",
+        int8_oversample: int = 4,
     ) -> None:
         if recover not in ("forward", "back", "none"):
             raise ValueError("recover must be 'forward', 'back' or 'none'")
+        if backend not in ("numpy", "int8", "auto"):
+            raise ValueError("backend must be 'numpy', 'int8' or 'auto'")
+        if backend in ("int8", "auto"):
+            try:
+                from ._int8 import Int8Index  # noqa: F401
+            except ImportError:
+                if backend == "int8":
+                    raise ImportError(
+                        "the int8 backend needs the compiled C++ extension; reinstall with a C++ compiler"
+                    ) from None
+                backend = "numpy"
+            else:
+                backend = "int8"
+        self.backend = backend
+        self.int8_oversample = max(1, int8_oversample)
+        self._int8 = None
+        self._int8_rows: dict[str, int] = {}
         self.path = path
         self.embedder = embedder
         self.extractor = extractor
@@ -273,6 +298,12 @@ class VersionedCorpus:
                 "SELECT COUNT(*) FROM versions WHERE status = 'pending'"
             ).fetchone()[0]
             out["cached_answers"] = self._db.execute("SELECT COUNT(*) FROM cache").fetchone()[0]
+            if self.backend == "int8":
+                out["index_bytes"] = self._int8.memory_bytes if self._int8 is not None else 0
+            else:
+                out["index_bytes"] = (self._matrix.nbytes if self._matrix is not None else 0) + sum(
+                    sub.nbytes for _, sub in self._candidate_cache.values()
+                )
             return out
 
     def documents(self) -> list[str]:
@@ -580,6 +611,39 @@ class VersionedCorpus:
             self._matrix_dirty = False
         return self._matrix, self._matrix_index
 
+    def _load_int8(self):
+        """Appends newly embedded texts to the int8 index (embeddings are never deleted)."""
+        if self._matrix_dirty or self._int8 is None:
+            from ._int8 import Int8Index
+
+            new = [
+                h
+                for (h,) in self._db.execute("SELECT hash FROM contents WHERE embedding IS NOT NULL")
+                if h not in self._int8_rows
+            ]
+            new.sort()
+            if new:
+                vectors = self._float_vectors(new)
+                if self._int8 is None:
+                    self._int8 = Int8Index(vectors.shape[1])
+                first = self._int8.add(vectors)
+                for i, h in enumerate(new):
+                    self._int8_rows[h] = first + i
+            self._matrix_dirty = False
+        return self._int8, self._int8_rows
+
+    def _float_vectors(self, hashes: Sequence[str]) -> np.ndarray:
+        """Exact float vectors from the database, in the order given."""
+        blobs: dict[str, bytes] = {}
+        for part in _chunks(list(hashes), 500):
+            marks = ",".join("?" * len(part))
+            blobs.update(
+                self._db.execute(f"SELECT hash, embedding FROM contents WHERE hash IN ({marks})", tuple(part))
+            )
+        if not hashes:
+            return np.zeros((0, 0), dtype=np.float32)
+        return np.vstack([np.frombuffer(blobs[h], dtype=np.float32) for h in hashes])
+
     def _scope(
         self,
         doc_ids: Sequence[str] | None,
@@ -642,10 +706,18 @@ class VersionedCorpus:
         if hit is not None and not self._matrix_dirty:
             self._candidate_cache.move_to_end(key)
             return hit
-        matrix, index = self._load_matrix()
+        if self.backend == "int8":
+            _, index = self._load_int8()
+        else:
+            matrix, index = self._load_matrix()
         sql, args = self._scope_sql("DISTINCT p.hash", doc_ids, version, all_versions)
         hashes = [h for (h,) in self._db.execute(sql + " ORDER BY p.hash", args) if h in index]
-        sub = matrix[[index[h] for h in hashes]] if hashes else np.zeros((0, 0), dtype=np.float32)
+        if self.backend == "int8":
+            sub = np.asarray([index[h] for h in hashes], dtype=np.int64)  # row numbers, not a copy
+        elif hashes:
+            sub = matrix[[index[h] for h in hashes]]
+        else:
+            sub = np.zeros((0, 0), dtype=np.float32)
         self._candidate_cache[key] = (hashes, sub)
         while len(self._candidate_cache) > 16:
             self._candidate_cache.popitem(last=False)
@@ -657,6 +729,8 @@ class VersionedCorpus:
         return q / norm if norm else q
 
     def _score(self, q: np.ndarray, hashes: Sequence[str]) -> np.ndarray:
+        if self.backend == "int8":
+            return self._float_vectors(hashes) @ q if hashes else np.zeros(0, dtype=np.float32)
         matrix, index = self._load_matrix()
         if not hashes or matrix.size == 0:
             return np.zeros(len(hashes), dtype=np.float32)
@@ -687,20 +761,30 @@ class VersionedCorpus:
             hashes, sub = self._candidates(doc_ids, version, all_versions)
             if not hashes or k <= 0:
                 return []
-            scores = sub @ q
-            if len(hashes) > k:
-                top = np.argpartition(-scores, k - 1)[:k]
+            if self.backend == "int8":
+                # Approximate int8 scores pick candidates; exact float scores rank them.
+                n = min(len(hashes), k * self.int8_oversample)
+                idx, _ = self._int8.search(q, sub, n)
+                cand = [hashes[i] for i in idx.tolist()]
+                exact = self._float_vectors(cand) @ q
+                ranked = sorted(zip(cand, exact.tolist()), key=lambda t: (-t[1], t[0]))[:k]
             else:
-                top = np.arange(len(hashes))
-            top = sorted(top.tolist(), key=lambda i: (-float(scores[i]), hashes[i]))
+                scores = sub @ q
+                if len(hashes) > k:
+                    top = np.argpartition(-scores, k - 1)[:k]
+                else:
+                    top = np.arange(len(hashes))
+                ranked = sorted(
+                    ((hashes[i], float(scores[i])) for i in top.tolist()), key=lambda t: (-t[1], t[0])
+                )
             if min_score is not None:
-                top = [i for i in top if float(scores[i]) >= min_score]
-            top_hashes = [hashes[i] for i in top]
+                ranked = [(h, sc) for h, sc in ranked if sc >= min_score]
+            top_hashes = [h for h, _ in ranked]
             sources: dict[str, list[Source]] = defaultdict(list)
             for d, vk, pos, h, status in self._scope(doc_ids, version, all_versions, hashes=top_hashes):
                 sources[h].append(Source(d, _vval(vk), pos, status))
             texts = self._texts(top_hashes)
-            return [Hit(h, texts[h], float(scores[i]), sources[h]) for i, h in zip(top, top_hashes)]
+            return [Hit(h, texts[h], sc, sources[h]) for h, sc in ranked]
 
     def _texts(self, hashes: Sequence[str]) -> dict[str, str]:
         out: dict[str, str] = {}
