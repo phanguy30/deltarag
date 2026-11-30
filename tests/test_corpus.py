@@ -128,3 +128,13 @@ def test_persistence(tmp_path):
         assert r.embedded == 3
         assert c.search("Beta Robotics acquisition", 1)[0].sources[0].version == 2024
         assert c.text("acme", 2022).split("\n\n") == V2022
+
+
+def test_history_by_exact_quote(acme):
+    # A sentence inside a paragraph that was edited in 2023 and unchanged in 2024.
+    (h,) = acme.history("suppliers in Asia for semiconductor components")
+    assert [s.status for s in h.steps] == ["new", "modified", "unchanged"]
+    # A quote added by the 2023 edit: the paragraph dates from 2022, the quote from 2023.
+    (h,) = acme.history("materially reduce our revenue")
+    assert h.first_seen == 2022
+    assert h.first_containing("materially reduce our revenue") == 2023

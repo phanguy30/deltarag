@@ -111,6 +111,16 @@ class PassageHistory:
         present = [s for s in self.steps if s.status != "removed"]
         return present[-1].version if present else None
 
+    def first_containing(self, quote: str) -> Any:
+        """The earliest version in this paragraph's lineage whose text contains ``quote``."""
+        from .text import normalize
+
+        q = normalize(quote)
+        for s in self.steps:
+            if s.text is not None and q in s.text:
+                return s.version
+        return None
+
 
 @dataclass
 class Fact:

@@ -834,22 +834,29 @@ class VersionedCorpus:
     ) -> list[PassageHistory]:
         """When did this passage first appear, how was it edited, and is it still there?
 
-        Exact text is looked up by hash. Otherwise the closest stored paragraph
-        (any version) is used if its similarity is at least ``min_score``.
-        Returns one history per document containing the passage.
+        Lookup order: the exact paragraph (by hash), then paragraphs that contain
+        the passage as an exact quote, then the most similar stored paragraph in
+        any version if its similarity is at least ``min_score``. Returns one
+        history per document, starting from the passage's earliest appearance.
         """
+        quote = T.normalize(passage)
         with self._lock:
-            h = T.content_hash(passage)
-            locs = self._locations(h, doc_ids)
-            if not locs:
-                hits = self.search(passage, 1, doc_ids=doc_ids, all_versions=True, min_score=min_score)
-                if not hits:
-                    return []
-                h = hits[0].hash
-                locs = self._locations(h, doc_ids)
+            locs = self._locations([T.content_hash(quote)], doc_ids)
+            if not locs and quote:
+                containing = [
+                    h for (h,) in self._db.execute("SELECT hash FROM contents WHERE instr(text, ?) > 0", (quote,))
+                ]
+                locs = self._locations(containing, doc_ids)
+        if not locs:
+            hits = self.search(passage, 1, doc_ids=doc_ids, all_versions=True, min_score=min_score)
+            if not hits:
+                return []
+            with self._lock:
+                locs = self._locations([hits[0].hash], doc_ids)
+        with self._lock:
             out = []
             seen_docs: set[str] = set()
-            for d, vk, pos in locs:  # ordered by doc, then version order, then position
+            for d, vk, pos, h in locs:  # ordered by doc, then version order, then position
                 if d in seen_docs:
                     continue
                 seen_docs.add(d)
@@ -859,19 +866,12 @@ class VersionedCorpus:
                 out.append(PassageHistory(d, h, steps, in_latest))
             return out
 
-    def _locations(self, h: str, doc_ids: Sequence[str] | None) -> list[tuple[str, str, int]]:
-        sql = (
-            "SELECT p.doc_id, p.version, p.pos FROM paragraphs p "
-            "JOIN versions v ON v.doc_id = p.doc_id AND v.version = p.version "
-            "WHERE v.status = 'committed' AND p.hash = ?"
-        )
-        args: list[Any] = [h]
-        if doc_ids is not None:
-            doc_ids = list(doc_ids)
-            if not doc_ids:
-                return []
-            sql += f" AND p.doc_id IN ({','.join('?' * len(doc_ids))})"
-            args.extend(doc_ids)
+    def _locations(
+        self, hashes: Sequence[str], doc_ids: Sequence[str] | None
+    ) -> list[tuple[str, str, int, str]]:
+        if not hashes:
+            return []
+        sql, args = self._scope_sql("p.doc_id, p.version, p.pos, p.hash", doc_ids, None, True, hashes)
         return self._db.execute(sql + " ORDER BY p.doc_id, v.seq, p.pos", args).fetchall()
 
     # ------------------------------------------------------------------ facts
