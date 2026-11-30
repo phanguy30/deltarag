@@ -653,6 +653,18 @@ class VersionedCorpus:
         hashes: Sequence[str] | None = None,
     ) -> list[tuple[str, str, int, str, str | None]]:
         """(doc_id, version key, position, hash, change status) for paragraphs in scope."""
+        latest_only = version is None and not all_versions
+        if latest_only and hashes is not None:
+            # A few hashes: look them up by index and keep latest versions in Python.
+            # Joining the "latest" CTE here makes SQLite scan far more rows.
+            latest = dict(
+                self._db.execute(
+                    "SELECT doc_id, version FROM versions v WHERE status = 'committed' AND seq = "
+                    "(SELECT MAX(seq) FROM versions v2 WHERE v2.doc_id = v.doc_id AND v2.status = 'committed')"
+                )
+            )
+            rows = self._scope(doc_ids, None, True, hashes=hashes)
+            return [r for r in rows if latest.get(r[0]) == r[1]]
         sql, args = self._scope_sql(
             "p.doc_id, p.version, p.pos, p.hash, ch.status",
             doc_ids,
