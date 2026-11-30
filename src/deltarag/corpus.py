@@ -30,7 +30,7 @@ import json
 import sqlite3
 import threading
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any, Protocol
@@ -112,7 +112,8 @@ CREATE TABLE IF NOT EXISTS changes (
     old_pos INTEGER,
     similarity REAL
 );
-CREATE INDEX IF NOT EXISTS changes_by_version ON changes (doc_id, version);
+CREATE INDEX IF NOT EXISTS changes_by_version ON changes (doc_id, version, new_pos);
+CREATE INDEX IF NOT EXISTS changes_by_old ON changes (doc_id, version, old_pos);
 CREATE TABLE IF NOT EXISTS facts (
     hash TEXT NOT NULL,
     subject TEXT NOT NULL,
@@ -215,6 +216,7 @@ class VersionedCorpus:
         self._matrix: np.ndarray | None = None
         self._matrix_index: dict[str, int] = {}
         self._matrix_dirty = True
+        self._candidate_cache: OrderedDict = OrderedDict()
         # Test hook: called with a stage name during ingest ("after_pending",
         # "after_embed_batch", "after_extract", "before_commit").
         self._fault_hook: Callable[[str], None] | None = None
@@ -519,6 +521,7 @@ class VersionedCorpus:
                     "UPDATE versions SET status = 'committed', committed_at = ? WHERE doc_id = ? AND version = ?",
                     (time.time(), doc_id, key),
                 )
+            self._candidate_cache.clear()
             embedded, extracted = self._db.execute(
                 "SELECT embedded, extracted FROM versions WHERE doc_id = ? AND version = ?", (doc_id, key)
             ).fetchone()
@@ -582,30 +585,71 @@ class VersionedCorpus:
         doc_ids: Sequence[str] | None,
         version: Any | None,
         all_versions: bool,
+        *,
+        hashes: Sequence[str] | None = None,
     ) -> list[tuple[str, str, int, str, str | None]]:
-        sql = (
-            "SELECT p.doc_id, p.version, p.pos, p.hash, ch.status FROM paragraphs p "
-            "JOIN versions v ON v.doc_id = p.doc_id AND v.version = p.version "
-            "LEFT JOIN changes ch ON ch.doc_id = p.doc_id AND ch.version = p.version AND ch.new_pos = p.pos "
-            "WHERE v.status = 'committed'"
+        """(doc_id, version key, position, hash, change status) for paragraphs in scope."""
+        sql, args = self._scope_sql(
+            "p.doc_id, p.version, p.pos, p.hash, ch.status",
+            doc_ids,
+            version,
+            all_versions,
+            hashes,
+            join="LEFT JOIN changes ch ON ch.doc_id = p.doc_id AND ch.version = p.version AND ch.new_pos = p.pos",
         )
+        return self._db.execute(sql + " ORDER BY p.doc_id, v.seq, p.pos", args).fetchall()
+
+    def _scope_sql(
+        self,
+        columns: str,
+        doc_ids: Sequence[str] | None,
+        version: Any | None,
+        all_versions: bool,
+        hashes: Sequence[str] | None = None,
+        join: str = "",
+    ) -> tuple[str, list[Any]]:
+        sql = f"SELECT {columns} FROM paragraphs p JOIN versions v ON v.doc_id = p.doc_id AND v.version = p.version"
         args: list[Any] = []
+        if version is None and not all_versions:
+            sql = (
+                "WITH latest AS (SELECT doc_id, MAX(seq) AS seq FROM versions "
+                "WHERE status = 'committed' GROUP BY doc_id) "
+                + sql
+                + " JOIN latest l ON l.doc_id = v.doc_id AND l.seq = v.seq"
+            )
+        if join:
+            sql += " " + join
+        sql += " WHERE v.status = 'committed'"
         if version is not None:
             sql += " AND p.version = ?"
             args.append(_vkey(version))
-        elif not all_versions:
-            sql += (
-                " AND v.seq = (SELECT MAX(v2.seq) FROM versions v2 "
-                "WHERE v2.doc_id = v.doc_id AND v2.status = 'committed')"
-            )
         if doc_ids is not None:
             doc_ids = list(doc_ids)
-            if not doc_ids:
-                return []
-            sql += f" AND p.doc_id IN ({','.join('?' * len(doc_ids))})"
+            sql += f" AND p.doc_id IN ({','.join('?' * len(doc_ids))})" if doc_ids else " AND 0"
             args.extend(doc_ids)
-        sql += " ORDER BY p.doc_id, v.seq, p.pos"
-        return self._db.execute(sql, args).fetchall()
+        if hashes is not None:
+            hashes = list(hashes)
+            sql += f" AND p.hash IN ({','.join('?' * len(hashes))})" if hashes else " AND 0"
+            args.extend(hashes)
+        return sql, args
+
+    def _candidates(
+        self, doc_ids: Sequence[str] | None, version: Any | None, all_versions: bool
+    ) -> tuple[list[str], np.ndarray]:
+        """Distinct hashes in scope and their embedding rows, cached until the next write."""
+        key = (tuple(doc_ids) if doc_ids is not None else None, version, all_versions)
+        hit = self._candidate_cache.get(key)
+        if hit is not None and not self._matrix_dirty:
+            self._candidate_cache.move_to_end(key)
+            return hit
+        matrix, index = self._load_matrix()
+        sql, args = self._scope_sql("DISTINCT p.hash", doc_ids, version, all_versions)
+        hashes = [h for (h,) in self._db.execute(sql + " ORDER BY p.hash", args) if h in index]
+        sub = matrix[[index[h] for h in hashes]] if hashes else np.zeros((0, 0), dtype=np.float32)
+        self._candidate_cache[key] = (hashes, sub)
+        while len(self._candidate_cache) > 16:
+            self._candidate_cache.popitem(last=False)
+        return hashes, sub
 
     def _embed_query(self, query: str) -> np.ndarray:
         q = np.asarray(self.embedder.embed_query(query), dtype=np.float32)
@@ -640,23 +684,23 @@ class VersionedCorpus:
         """
         q = self._embed_query(query)  # may be a network call: done outside the lock
         with self._lock:
-            rows = self._scope(doc_ids, version, all_versions)
-            sources: dict[str, list[Source]] = defaultdict(list)
-            for d, vk, pos, h, status in rows:
-                sources[h].append(Source(d, _vval(vk), pos, status))
-            hashes = sorted(sources)
-            if not hashes:
+            hashes, sub = self._candidates(doc_ids, version, all_versions)
+            if not hashes or k <= 0:
                 return []
-            scores = self._score(q, hashes)
-            order = sorted(range(len(hashes)), key=lambda i: (-float(scores[i]), hashes[i]))
-            texts = self._texts([hashes[i] for i in order[:k]])
-            hits = []
-            for i in order[:k]:
-                score = float(scores[i])
-                if min_score is not None and score < min_score:
-                    break
-                hits.append(Hit(hashes[i], texts[hashes[i]], score, sources[hashes[i]]))
-            return hits
+            scores = sub @ q
+            if len(hashes) > k:
+                top = np.argpartition(-scores, k - 1)[:k]
+            else:
+                top = np.arange(len(hashes))
+            top = sorted(top.tolist(), key=lambda i: (-float(scores[i]), hashes[i]))
+            if min_score is not None:
+                top = [i for i in top if float(scores[i]) >= min_score]
+            top_hashes = [hashes[i] for i in top]
+            sources: dict[str, list[Source]] = defaultdict(list)
+            for d, vk, pos, h, status in self._scope(doc_ids, version, all_versions, hashes=top_hashes):
+                sources[h].append(Source(d, _vval(vk), pos, status))
+            texts = self._texts(top_hashes)
+            return [Hit(h, texts[h], float(scores[i]), sources[h]) for i, h in zip(top, top_hashes)]
 
     def _texts(self, hashes: Sequence[str]) -> dict[str, str]:
         out: dict[str, str] = {}
