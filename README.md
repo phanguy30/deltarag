@@ -46,15 +46,19 @@ questions.
 | **Incremental knowledge graph** | An optional `extractor` (for example an LLM call that returns `(subject, relation, object)` triples) runs only on new text. Facts keep their provenance, and `fact_timeline` shows when each fact appeared and disappeared. |
 | **Crash-safe ingest** | A version stays invisible until it is fully embedded, extracted and diffed. A crash at any point leaves the database at "before" or (after automatic recovery) "after", and paid embedding work is never repeated. |
 | **Concurrent use** | Searches never wait on embedding or LLM calls. Different documents can be ingested in parallel threads. |
+| **C++ int8 search backend** | An optional pybind11 extension holds vectors as int8 (7.9× less memory than the NumPy backend at 200k passages) and is appended to incrementally. Candidates are picked by int8 score in C++, then ranked exactly with the stored float vectors. |
+| **MCP server** | `deltarag-mcp` exposes `search`, `new_since`, `diff`, `history`, `fact_timeline` and more as tools, so Claude and other agents can query versioned documents directly. |
 | **LangChain integration** | Works with any LangChain `Embeddings`, plus a `DeltaRagRetriever` (`latest`, `version`, `all_versions` and `new_since` modes) and a `DeltaRagLLMCache`. |
 
 ## Install
 
 ```bash
-pip install -e ".[langchain]"      # from a clone; requires Python 3.10+
+pip install -e ".[langchain,mcp]"   # from a clone; requires Python 3.10+
 ```
 
-The core needs only NumPy. Storage is a single SQLite file.
+The core needs only NumPy. Storage is a single SQLite file. With a C++17
+compiler, installing also builds the optional int8 backend. Without one it is
+skipped, and everything runs on NumPy.
 
 ## Quick start
 
@@ -106,6 +110,42 @@ set_llm_cache(DeltaRagLLMCache(corpus))
 
 Each returned `Document` carries `doc_id`, `version`, `status`, `content_hash`
 and, for repeated text, every place it appears (`sources`).
+
+## Search backends
+
+```python
+corpus = VersionedCorpus("big.sqlite", embedder=emb, backend="int8")   # or "auto"
+```
+
+| Backend | Memory | How it scores |
+|---|---|---|
+| `numpy` (default) | float32 matrix | exact cosine over every candidate |
+| `int8` (C++) | int8 + one scale per vector | int8 dot products pick `k × 4` candidates, which are then ranked by exact cosine |
+
+Both return exact final scores. The int8 backend can only miss a result when
+quantization pushes a true top-k vector below the oversampled candidate cut
+(`int8_oversample`, default 4). In the benchmark below that never happened.
+
+## MCP server for AI agents
+
+```bash
+claude mcp add deltarag -- deltarag-mcp --db filings.sqlite            # read-only tools
+claude mcp add deltarag -- deltarag-mcp --db filings.sqlite --allow-ingest
+```
+
+| Tool | What it does |
+|---|---|
+| `list_documents` | documents and their versions |
+| `search` | semantic search over the latest, one or all versions |
+| `new_since` | text added or edited after a version, with `first_seen` |
+| `diff` | paragraph-level diff between two versions |
+| `history` | when a passage or quote first appeared, every edit, and whether it's still there |
+| `fact_timeline` | knowledge-graph facts with the versions they appear in |
+| `stats` | corpus counters |
+| `ingest` | add a version (only with `--allow-ingest`) |
+
+`--embedder` must match the model the database was built with (`hash`,
+`openai` or `hf`).
 
 ## Knowledge-graph facts
 
@@ -160,11 +200,26 @@ every paragraph, so diff accuracy can be scored.
 | Same questions re-asked after a yearly update, answered from cache | 50.5% of 1,500 |
 | Cached answers served on outdated text | 0 |
 | Duplicate slots in a plain vector store's top-10 (all versions) | 71.5% |
-| Search over 8,175 latest passages, p50 / p95 | 1.3 / 1.4 ms |
+| Search over 8,175 latest passages, p50 / p95 | 0.4 / 0.5 ms |
 
 These numbers follow from the chosen change rates, and synthetic edits are
 cleaner than real ones. Treat them as a demonstration of the mechanism, not a
 claim about real documents.
+
+### Search backends
+
+`python benchmarks/backends.py` runs on synthetic clustered 384-dimensional
+vectors (200 queries, k = 10), on an Apple M-series laptop:
+
+| Passages | Backend | Index memory | Search p50 / p95 | Top-10 same as exact |
+|---|---|---|---|---|
+| 50,000 | NumPy | 146.5 MiB | 1.48 / 1.68 ms | 100% |
+| 50,000 | C++ int8 | 18.5 MiB | 1.02 / 1.17 ms | 100% |
+| 200,000 | NumPy | 585.9 MiB | 5.42 / 6.01 ms | 100% |
+| 200,000 | C++ int8 | 74.0 MiB | 3.45 / 3.91 ms | 100% |
+
+NumPy memory includes the cached per-scope copy of the matrix. The int8 backend
+indexes rows in place, so it needs no copy.
 
 ### Real documents: SEC 10-K filings
 
@@ -181,10 +236,9 @@ python examples/edgar_10k.py AAPL MSFT NVDA JPM XOM --years 6
 
 - Versions of a document must be ingested oldest first. Each is diffed against
   the previous one.
-- Vector search is exact: a NumPy matrix product over normalized embeddings,
-  cached per search scope. Cost grows linearly with corpus size (1.3 ms over
-  8k passages in the benchmark). An approximate index backend is planned for
-  much larger corpora.
+- Both backends scan every candidate, so search cost grows linearly with corpus
+  size (about 3.5 ms at 200k passages with int8). A graph index such as HNSW
+  would be needed for tens of millions of passages.
 - Use one process per database file. Each `VersionedCorpus` caches embeddings
   in memory, so it won't see versions committed by another process until it is
   reopened. Threads within one process are fine.
