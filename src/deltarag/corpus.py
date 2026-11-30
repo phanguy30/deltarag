@@ -206,7 +206,8 @@ class VersionedCorpus:
         self.extractor = extractor
         self.similarity_threshold = similarity_threshold
         self.batch_size = batch_size
-        self._lock = threading.RLock()
+        self._lock = threading.RLock()  # guards the connection; never held during embedder/extractor calls
+        self._doc_locks: dict[str, threading.Lock] = {}
         self._db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA synchronous=FULL")
@@ -323,6 +324,13 @@ class VersionedCorpus:
 
     # ------------------------------------------------------------------ ingest
 
+    def _doc_lock(self, doc_id: str) -> threading.Lock:
+        with self._lock:
+            lock = self._doc_locks.get(doc_id)
+            if lock is None:
+                lock = self._doc_locks[doc_id] = threading.Lock()
+            return lock
+
     def ingest(
         self,
         doc_id: str,
@@ -336,15 +344,19 @@ class VersionedCorpus:
         ``content`` is either one string (split into paragraphs on blank lines)
         or a list of paragraphs. Re-ingesting a committed version with the same
         content is a no-op; with different content it raises VersionExistsError.
+
+        Thread-safe. Ingests of the same document run one at a time; different
+        documents can be ingested in parallel. Searches don't wait for embedding
+        or extraction calls, and only see committed versions.
         """
         paras = T.split_paragraphs(content)
         hashes = [T.content_hash(p) for p in paras]
         key = _vkey(version)
-        with self._lock:
-            row = self._db.execute(
-                "SELECT status FROM versions WHERE doc_id = ? AND version = ?", (doc_id, key)
-            ).fetchone()
-            if row is not None:
+        with self._doc_lock(doc_id):
+            with self._lock:
+                row = self._db.execute(
+                    "SELECT status FROM versions WHERE doc_id = ? AND version = ?", (doc_id, key)
+                ).fetchone()
                 stored = [
                     r[0]
                     for r in self._db.execute(
@@ -352,6 +364,7 @@ class VersionedCorpus:
                         (doc_id, key),
                     )
                 ]
+            if row is not None:
                 if stored == hashes:
                     if row[0] == "committed":
                         return IngestResult(doc_id, version, len(paras), 0, 0, skipped=True)
@@ -362,13 +375,15 @@ class VersionedCorpus:
                     )
                 self._discard(doc_id, key)  # pending with different content: start over
 
-            for (pending_key,) in self._db.execute(
-                "SELECT version FROM versions WHERE doc_id = ? AND status = 'pending' ORDER BY seq",
-                (doc_id,),
-            ).fetchall():
+            with self._lock:
+                earlier = self._db.execute(
+                    "SELECT version FROM versions WHERE doc_id = ? AND status = 'pending' ORDER BY seq",
+                    (doc_id,),
+                ).fetchall()
+            for (pending_key,) in earlier:
                 self._finish(doc_id, pending_key)
 
-            with self._tx() as db:
+            with self._lock, self._tx() as db:
                 seq = db.execute(
                     "SELECT COALESCE(MAX(seq), 0) + 1 FROM versions WHERE doc_id = ?", (doc_id,)
                 ).fetchone()[0]
@@ -389,52 +404,60 @@ class VersionedCorpus:
             return self._finish(doc_id, key)
 
     def _finish(self, doc_id: str, key: str) -> IngestResult:
-        """Embeds, extracts, diffs and commits a pending version. Safe to call repeatedly."""
-        seq = self._db.execute(
-            "SELECT seq FROM versions WHERE doc_id = ? AND version = ?", (doc_id, key)
-        ).fetchone()[0]
+        """Embeds, extracts, diffs and commits a pending version. Safe to call repeatedly.
 
-        todo = self._db.execute(
-            "SELECT DISTINCT c.hash, c.text FROM paragraphs p JOIN contents c ON c.hash = p.hash "
-            "WHERE p.doc_id = ? AND p.version = ? AND c.embedding IS NULL ORDER BY c.hash",
-            (doc_id, key),
-        ).fetchall()
+        The caller holds the document's ingest lock. The corpus lock is taken only
+        around database work, never around embedder or extractor calls.
+        """
+        with self._lock:
+            seq = self._db.execute(
+                "SELECT seq FROM versions WHERE doc_id = ? AND version = ?", (doc_id, key)
+            ).fetchone()[0]
+            todo = self._db.execute(
+                "SELECT DISTINCT c.hash, c.text FROM paragraphs p JOIN contents c ON c.hash = p.hash "
+                "WHERE p.doc_id = ? AND p.version = ? AND c.embedding IS NULL ORDER BY c.hash",
+                (doc_id, key),
+            ).fetchall()
         for batch in _chunks(todo, self.batch_size):
             vectors = np.asarray(self.embedder.embed_documents([t for _, t in batch]), dtype=np.float32)
             if vectors.ndim != 2 or vectors.shape[0] != len(batch):
                 raise DeltaRagError("embedder returned the wrong number of vectors")
-            dim = self._db.execute("SELECT dim FROM contents WHERE dim IS NOT NULL LIMIT 1").fetchone()
-            if dim is not None and dim[0] != vectors.shape[1]:
-                raise DeltaRagError(
-                    f"embedding dimension changed from {dim[0]} to {vectors.shape[1]}"
-                )
             norms = np.linalg.norm(vectors, axis=1, keepdims=True)
             vectors = vectors / np.where(norms == 0, 1.0, norms)
-            with self._tx() as db:
-                db.executemany(
-                    "UPDATE contents SET embedding = ?, dim = ? WHERE hash = ?",
-                    [(v.tobytes(), vectors.shape[1], h) for (h, _), v in zip(batch, vectors)],
-                )
-                db.execute(
-                    "UPDATE versions SET embedded = embedded + ? WHERE doc_id = ? AND version = ?",
-                    (len(batch), doc_id, key),
-                )
-                self._bump(db, "texts_embedded", len(batch))
-            self._matrix_dirty = True
+            with self._lock:
+                dim = self._db.execute(
+                    "SELECT dim FROM contents WHERE dim IS NOT NULL LIMIT 1"
+                ).fetchone()
+                if dim is not None and dim[0] != vectors.shape[1]:
+                    raise DeltaRagError(
+                        f"embedding dimension changed from {dim[0]} to {vectors.shape[1]}"
+                    )
+                with self._tx() as db:
+                    db.executemany(
+                        "UPDATE contents SET embedding = ?, dim = ? WHERE hash = ? AND embedding IS NULL",
+                        [(v.tobytes(), vectors.shape[1], h) for (h, _), v in zip(batch, vectors)],
+                    )
+                    db.execute(
+                        "UPDATE versions SET embedded = embedded + ? WHERE doc_id = ? AND version = ?",
+                        (len(batch), doc_id, key),
+                    )
+                    self._bump(db, "texts_embedded", len(batch))
+                self._matrix_dirty = True
             self._hook("after_embed_batch")
 
         if self.extractor is not None:
-            todo = self._db.execute(
-                "SELECT DISTINCT c.hash, c.text FROM paragraphs p JOIN contents c ON c.hash = p.hash "
-                "WHERE p.doc_id = ? AND p.version = ? AND c.extracted = 0 ORDER BY c.hash",
-                (doc_id, key),
-            ).fetchall()
+            with self._lock:
+                todo = self._db.execute(
+                    "SELECT DISTINCT c.hash, c.text FROM paragraphs p JOIN contents c ON c.hash = p.hash "
+                    "WHERE p.doc_id = ? AND p.version = ? AND c.extracted = 0 ORDER BY c.hash",
+                    (doc_id, key),
+                ).fetchall()
             for h, t in todo:
                 triples = [
                     (h, _normalize_entity(s), _normalize_entity(r), _normalize_entity(o))
                     for s, r, o in self.extractor(t)
                 ]
-                with self._tx() as db:
+                with self._lock, self._tx() as db:
                     db.executemany(
                         "INSERT OR IGNORE INTO facts(hash, subject, relation, object) VALUES (?, ?, ?, ?)",
                         triples,
@@ -447,22 +470,19 @@ class VersionedCorpus:
                     self._bump(db, "texts_extracted", 1)
             self._hook("after_extract")
 
-        prev = self._db.execute(
-            "SELECT version FROM versions WHERE doc_id = ? AND status = 'committed' AND seq < ? "
-            "ORDER BY seq DESC LIMIT 1",
-            (doc_id, seq),
-        ).fetchone()
-        new_paras = self._paras(doc_id, key)
-        old_paras = self._paras(doc_id, prev[0]) if prev else []
+        with self._lock:
+            prev = self._db.execute(
+                "SELECT version FROM versions WHERE doc_id = ? AND status = 'committed' AND seq < ? "
+                "ORDER BY seq DESC LIMIT 1",
+                (doc_id, seq),
+            ).fetchone()
+            new_paras = self._paras(doc_id, key)
+            old_paras = self._paras(doc_id, prev[0]) if prev else []
         matches = match_paragraphs(old_paras, new_paras, self.similarity_threshold)
         new_hashes = {p.hash for p in new_paras}
         old_hash_at = {p.position: p.hash for p in old_paras}
         gone = sorted(
-            {
-                old_hash_at[m.old_position]
-                for m in matches
-                if m.status in ("removed", "modified")
-            }
+            {old_hash_at[m.old_position] for m in matches if m.status in ("removed", "modified")}
             - new_hashes
         )
         summary = {"new": 0, "modified": 0, "removed": 0, "unchanged": 0}
@@ -470,42 +490,43 @@ class VersionedCorpus:
             summary[m.status] += 1
 
         self._hook("before_commit")
-        with self._tx() as db:
-            db.execute("DELETE FROM changes WHERE doc_id = ? AND version = ?", (doc_id, key))
-            db.executemany(
-                "INSERT INTO changes(doc_id, version, status, new_pos, old_pos, similarity) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                [(doc_id, key, m.status, m.new_position, m.old_position, m.similarity) for m in matches],
-            )
-            invalidated = 0
-            for part in _chunks(gone, 500):
-                marks = ",".join("?" * len(part))
-                keys = [
-                    r[0]
-                    for r in db.execute(
-                        f"SELECT DISTINCT key FROM cache_sources WHERE doc_id = ? AND hash IN ({marks})",
-                        (doc_id, *part),
-                    )
-                ]
-                for kpart in _chunks(keys, 500):
-                    kmarks = ",".join("?" * len(kpart))
-                    db.execute(f"DELETE FROM cache WHERE key IN ({kmarks})", tuple(kpart))
-                    db.execute(f"DELETE FROM cache_sources WHERE key IN ({kmarks})", tuple(kpart))
-                invalidated += len(keys)
-            self._bump(db, "cache_invalidated", invalidated)
-            self._bump(db, "paragraphs_ingested", len(new_paras))
-            db.execute(
-                "UPDATE versions SET status = 'committed', committed_at = ? WHERE doc_id = ? AND version = ?",
-                (time.time(), doc_id, key),
-            )
-        embedded, extracted = self._db.execute(
-            "SELECT embedded, extracted FROM versions WHERE doc_id = ? AND version = ?", (doc_id, key)
-        ).fetchone()
+        with self._lock:
+            with self._tx() as db:
+                db.execute("DELETE FROM changes WHERE doc_id = ? AND version = ?", (doc_id, key))
+                db.executemany(
+                    "INSERT INTO changes(doc_id, version, status, new_pos, old_pos, similarity) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    [(doc_id, key, m.status, m.new_position, m.old_position, m.similarity) for m in matches],
+                )
+                invalidated = 0
+                for part in _chunks(gone, 500):
+                    marks = ",".join("?" * len(part))
+                    keys = [
+                        r[0]
+                        for r in db.execute(
+                            f"SELECT DISTINCT key FROM cache_sources WHERE doc_id = ? AND hash IN ({marks})",
+                            (doc_id, *part),
+                        )
+                    ]
+                    for kpart in _chunks(keys, 500):
+                        kmarks = ",".join("?" * len(kpart))
+                        db.execute(f"DELETE FROM cache WHERE key IN ({kmarks})", tuple(kpart))
+                        db.execute(f"DELETE FROM cache_sources WHERE key IN ({kmarks})", tuple(kpart))
+                    invalidated += len(keys)
+                self._bump(db, "cache_invalidated", invalidated)
+                self._bump(db, "paragraphs_ingested", len(new_paras))
+                db.execute(
+                    "UPDATE versions SET status = 'committed', committed_at = ? WHERE doc_id = ? AND version = ?",
+                    (time.time(), doc_id, key),
+                )
+            embedded, extracted = self._db.execute(
+                "SELECT embedded, extracted FROM versions WHERE doc_id = ? AND version = ?", (doc_id, key)
+            ).fetchone()
         return IngestResult(doc_id, _vval(key), len(new_paras), embedded, extracted, summary)
 
     def _discard(self, doc_id: str, key: str) -> None:
         """Deletes a pending version. Shared contents and their embeddings are kept for reuse."""
-        with self._tx() as db:
+        with self._lock, self._tx() as db:
             db.execute("DELETE FROM paragraphs WHERE doc_id = ? AND version = ?", (doc_id, key))
             db.execute("DELETE FROM changes WHERE doc_id = ? AND version = ?", (doc_id, key))
             db.execute(
@@ -522,16 +543,24 @@ class VersionedCorpus:
 
     def recover(self) -> list[IngestResult]:
         """Finishes every version left pending by a crash. Already-embedded texts are not re-embedded."""
-        with self._lock:
-            return [self._finish(d, _vkey(v)) for d, v in self.pending()]
+        results = []
+        for d, v in self.pending():
+            with self._doc_lock(d):
+                with self._lock:
+                    row = self._db.execute(
+                        "SELECT status FROM versions WHERE doc_id = ? AND version = ?", (d, _vkey(v))
+                    ).fetchone()
+                if row is not None and row[0] == "pending":
+                    results.append(self._finish(d, _vkey(v)))
+        return results
 
     def rollback_pending(self) -> int:
         """Discards every pending version instead of finishing it."""
-        with self._lock:
-            items = self.pending()
-            for d, v in items:
+        items = self.pending()
+        for d, v in items:
+            with self._doc_lock(d):
                 self._discard(d, _vkey(v))
-            return len(items)
+        return len(items)
 
     # ------------------------------------------------------------------ search
 
@@ -578,14 +607,15 @@ class VersionedCorpus:
         sql += " ORDER BY p.doc_id, v.seq, p.pos"
         return self._db.execute(sql, args).fetchall()
 
-    def _score(self, query: str, hashes: Sequence[str]) -> np.ndarray:
+    def _embed_query(self, query: str) -> np.ndarray:
+        q = np.asarray(self.embedder.embed_query(query), dtype=np.float32)
+        norm = np.linalg.norm(q)
+        return q / norm if norm else q
+
+    def _score(self, q: np.ndarray, hashes: Sequence[str]) -> np.ndarray:
         matrix, index = self._load_matrix()
         if not hashes or matrix.size == 0:
             return np.zeros(len(hashes), dtype=np.float32)
-        q = np.asarray(self.embedder.embed_query(query), dtype=np.float32)
-        norm = np.linalg.norm(q)
-        if norm:
-            q = q / norm
         return matrix[[index[h] for h in hashes]] @ q
 
     def search(
@@ -608,6 +638,7 @@ class VersionedCorpus:
         Identical text appearing in several documents or versions is scored once
         and returned once, with all of its sources.
         """
+        q = self._embed_query(query)  # may be a network call: done outside the lock
         with self._lock:
             rows = self._scope(doc_ids, version, all_versions)
             sources: dict[str, list[Source]] = defaultdict(list)
@@ -616,7 +647,7 @@ class VersionedCorpus:
             hashes = sorted(sources)
             if not hashes:
                 return []
-            scores = self._score(query, hashes)
+            scores = self._score(q, hashes)
             order = sorted(range(len(hashes)), key=lambda i: (-float(scores[i]), hashes[i]))
             texts = self._texts([hashes[i] for i in order[:k]])
             hits = []
@@ -680,6 +711,7 @@ class VersionedCorpus:
         that contains that exact text. With a query, results are ranked by
         similarity to it; otherwise they are in document order.
         """
+        q = self._embed_query(query) if query is not None else None
         with self._lock:
             d = self.diff(doc_id, since, version)
             wanted = {"new", "modified"} if include_modified else {"new"}
@@ -697,8 +729,8 @@ class VersionedCorpus:
             for c in out:
                 if c.hash in first:
                     c.first_seen = _vval(first[c.hash])
-            if query is not None and out:
-                scores = self._score(query, [c.hash for c in out])
+            if q is not None and out:
+                scores = self._score(q, [c.hash for c in out])
                 for c, s in zip(out, scores):
                     c.score = float(s)
                 out.sort(key=lambda c: (-(c.score or 0.0), c.position or 0))
