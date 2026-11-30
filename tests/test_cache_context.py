@@ -74,3 +74,21 @@ def test_prompt_puts_static_instructions_first():
     p1 = build_prompt("question one", ctx, instructions="RULES")
     p2 = build_prompt("question two", ctx, instructions="RULES")
     assert p1.startswith("RULES\n\nContext:") and p2.startswith("RULES\n\nContext:")
+
+
+def test_cached_answer_survives_a_version_bump_when_evidence_is_unchanged(corpus):
+    corpus.ingest("acme", 2022, V2022)
+    calls = []
+
+    def llm(prompt):
+        calls.append(prompt)
+        return "answer"
+
+    corpus.answer("forward-looking statements risks uncertainties", llm, k=1)
+    corpus.ingest("acme", 2023, V2023)  # the boilerplate is unchanged
+    a = corpus.answer("forward-looking statements risks uncertainties", llm, k=1)
+    assert a.cached and len(calls) == 1
+    assert "2023" in a.prompt  # the prompt shows the new version label
+
+    exact = corpus.answer("forward-looking statements risks uncertainties", llm, k=1, cache_key="prompt")
+    assert not exact.cached

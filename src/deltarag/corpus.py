@@ -907,23 +907,36 @@ class VersionedCorpus:
         version: Any | None = None,
         instructions: str = DEFAULT_INSTRUCTIONS,
         count_tokens: Callable[[str], int] | None = None,
+        cache_key: str = "content",
     ) -> Answer:
         """Retrieve, build a deduplicated context, and call ``llm(prompt)`` unless the answer is cached.
 
-        The cache key is the model plus the full prompt, so a changed context
-        never returns a stale answer. Cached answers that cited a paragraph are
-        also deleted when that paragraph is removed or edited in a later version.
+        ``cache_key="content"`` (default) keys the cache on the model, the
+        instructions, the question and the exact passage texts, in order. Version
+        labels in the prompt are treated as metadata, so when a new version keeps
+        the same evidence, the cached answer is reused instead of paying for a
+        new LLM call. ``cache_key="prompt"`` keys on the full prompt text instead.
+
+        Either way, different evidence means a different key, so a cached answer
+        is never served for changed context. Cached answers are also deleted when
+        a paragraph they cited is removed or edited in a later version.
         """
+        if cache_key not in ("content", "prompt"):
+            raise ValueError("cache_key must be 'content' or 'prompt'")
         hits = self.search(question, k, doc_ids=doc_ids, version=version)
         kwargs = {"count_tokens": count_tokens} if count_tokens else {}
         context = build_context(hits, token_budget=token_budget, **kwargs)
         prompt = build_prompt(question, context, instructions)
+        if cache_key == "content":
+            key_text = json.dumps([instructions, question, [h.hash for h in context.passages]])
+        else:
+            key_text = prompt
         cache = self.cache
-        cached = cache.get(model, prompt)
+        cached = cache.get(model, key_text)
         if cached is not None:
             return Answer(cached, context, prompt, cached=True)
         response = llm(prompt)
-        cache.put(model, prompt, response, sources=context.passages)
+        cache.put(model, key_text, response, sources=context.passages)
         return Answer(response, context, prompt, cached=False)
 
 
