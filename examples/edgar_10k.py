@@ -52,6 +52,8 @@ def fetch(url: str) -> bytes:
 
 
 def ticker_to_cik(ticker: str) -> int:
+    if ticker.upper().removeprefix("CIK").isdigit():  # a CIK number can be passed directly
+        return int(ticker.upper().removeprefix("CIK"))
     table = json.loads(fetch("https://www.sec.gov/files/company_tickers.json"))
     for row in table.values():
         if row["ticker"].upper() == ticker.upper():
@@ -107,6 +109,12 @@ def main() -> None:
     for ticker in args.tickers:
         cik = ticker_to_cik(ticker)
         reports = annual_reports(cik)[-args.years :]
+        if not reports:
+            print(
+                f"{ticker.upper():6} no 10-K filings under CIK {cik}. If the ticker moved to a new "
+                f"registrant, pass the old CIK instead (for example CIK34088 for Exxon Mobil Corp)."
+            )
+            continue
         for period, url in reports:
             year = int(period[:4])
             paras = html_to_paragraphs(fetch(url).decode("utf-8", errors="replace"))

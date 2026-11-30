@@ -223,13 +223,24 @@ indexes rows in place, so it needs no copy.
 
 ### Real documents: SEC 10-K filings
 
-`examples/edgar_10k.py` downloads several years of 10-K filings from SEC EDGAR,
-ingests them, and reports embedding savings and what's new since the first
-year:
+Six consecutive annual reports each for Apple, Microsoft, NVIDIA and JPMorgan
+Chase (24 filings, 28,869 paragraphs), from SEC EDGAR. Full results are in
+[benchmarks/edgar.md](benchmarks/edgar.md).
+
+| Metric | Value |
+|---|---|
+| Embedding calls saved, all 24 filings | 39.5% (17,468 of 28,869 paragraphs embedded) |
+| Embedding calls saved per yearly update | 46.7% |
+| Paragraphs unchanged / modified / new year over year | 44.5% / 24.5% / 31.0% |
+| Ingest time, including download and parsing | 99.6 s |
+
+Real filings change more than the synthetic benchmark assumes: a quarter of
+paragraphs are lightly edited each year, often only their dates and figures.
+To reproduce:
 
 ```bash
 export SEC_USER_AGENT="Your Name your.email@example.com"   # required by the SEC
-python examples/edgar_10k.py AAPL MSFT NVDA JPM XOM --years 6
+python examples/edgar_10k.py AAPL MSFT NVDA JPM --years 6
 ```
 
 ## Limitations
