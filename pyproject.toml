@@ -14,7 +14,11 @@ keywords = ["rag", "retrieval", "versioning", "diff", "langchain", "embeddings",
 
 [project.optional-dependencies]
 langchain = ["langchain-core>=0.3"]
-dev = ["pytest>=8", "langchain-core>=0.3"]
+mcp = ["mcp>=1.2"]
+dev = ["pytest>=8", "langchain-core>=0.3", "mcp>=1.2"]
+
+[project.scripts]
+deltarag-mcp = "deltarag.mcp_server:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
