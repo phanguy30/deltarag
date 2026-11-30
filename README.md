@@ -185,6 +185,9 @@ python examples/edgar_10k.py AAPL MSFT NVDA JPM XOM --years 6
   cached per search scope. Cost grows linearly with corpus size (1.3 ms over
   8k passages in the benchmark). An approximate index backend is planned for
   much larger corpora.
+- Use one process per database file. Each `VersionedCorpus` caches embeddings
+  in memory, so it won't see versions committed by another process until it is
+  reopened. Threads within one process are fine.
 - Paragraph matching is lexical (word sets). A paragraph that was completely
   reworded shows up as removed plus new.
 - With `cache_key="content"` (the default), a cached answer is reused when the
